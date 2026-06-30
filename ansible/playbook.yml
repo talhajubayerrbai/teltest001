@@ -1,0 +1,238 @@
+---
+- name: Deploy FastAPI application to EC2
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    app_dir: /opt/app
+    venv_dir: /opt/app/.venv
+    app_user: ubuntu
+    python_bin: /usr/bin/python3.11
+    gunicorn_bin: /opt/app/.venv/bin/gunicorn
+    service_name: gunicorn
+
+  tasks:
+
+    # -----------------------------------------------------------------------
+    # System dependencies
+    # -----------------------------------------------------------------------
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install system packages
+      apt:
+        name:
+          - python3.11
+          - python3.11-venv
+          - python3.11-dev
+          - python3-pip
+          - nginx
+          - git
+          - curl
+          - build-essential
+          - libpq-dev
+        state: present
+
+    # -----------------------------------------------------------------------
+    # Application directory & code
+    # -----------------------------------------------------------------------
+    - name: Create application directory
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0755"
+
+    - name: Copy application code to server
+      synchronize:
+        src: "{{ playbook_dir }}/../"
+        dest: "{{ app_dir }}/"
+        delete: yes
+        recursive: yes
+        rsync_opts:
+          - "--exclude=.git"
+          - "--exclude=__pycache__"
+          - "--exclude=*.pyc"
+          - "--exclude=.github"
+          - "--exclude=terraform"
+          - "--exclude=ansible"
+          - "--exclude=.venv"
+          - "--exclude=node_modules"
+
+    - name: Set ownership of application directory
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        recurse: yes
+
+    # -----------------------------------------------------------------------
+    # Python virtual environment & dependencies
+    # -----------------------------------------------------------------------
+    - name: Create Python virtual environment at /opt/app/.venv
+      become_user: "{{ app_user }}"
+      command: "{{ python_bin }} -m venv {{ venv_dir }}"
+      args:
+        creates: "{{ venv_dir }}/bin/activate"
+
+    - name: Upgrade pip inside venv
+      become_user: "{{ app_user }}"
+      command: "{{ venv_dir }}/bin/pip install --upgrade pip"
+
+    - name: Install Python dependencies from requirements.txt
+      become_user: "{{ app_user }}"
+      command: "{{ venv_dir }}/bin/pip install -r {{ app_dir }}/requirements.txt"
+      when: >
+        (lookup('pipe', 'test -f ' + app_dir + '/requirements.txt && echo yes || echo no') == 'yes')
+
+    - name: Install core Python packages (gunicorn, uvicorn, fastapi, asyncpg, sqlalchemy)
+      become_user: "{{ app_user }}"
+      command: >
+        {{ venv_dir }}/bin/pip install
+        gunicorn
+        uvicorn[standard]
+        fastapi
+        asyncpg
+        sqlalchemy[asyncio]
+        python-multipart
+        httpx
+        aiofiles
+
+    # -----------------------------------------------------------------------
+    # Environment configuration
+    # -----------------------------------------------------------------------
+    - name: Write /opt/app/.env file
+      shell: |
+        cat > {{ app_dir }}/.env << 'ENVEOF'
+        DATABASE_URL=postgresql+asyncpg://{{ db_username }}:{{ db_password }}@{{ rds_host }}/{{ db_name }}
+        APP_ENV=production
+        PORT=8000
+        HOST=0.0.0.0
+        ENVEOF
+      args:
+        executable: /bin/bash
+
+    - name: Set ownership of .env file
+      file:
+        path: "{{ app_dir }}/.env"
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0600"
+
+    # -----------------------------------------------------------------------
+    # systemd service for gunicorn
+    # -----------------------------------------------------------------------
+    - name: Write gunicorn systemd service unit
+      copy:
+        dest: /etc/systemd/system/gunicorn.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Gunicorn instance to serve FastAPI app
+          After=network.target
+
+          [Service]
+          User={{ app_user }}
+          Group={{ app_user }}
+          WorkingDirectory={{ app_dir }}
+          EnvironmentFile={{ app_dir }}/.env
+          ExecStart={{ gunicorn_bin }} app.main:app -k uvicorn.workers.UvicornWorker -w 4 -b 0.0.0.0:8000
+          Restart=always
+          RestartSec=5
+          StandardOutput=journal
+          StandardError=journal
+          SyslogIdentifier=gunicorn
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and start gunicorn service
+      systemd:
+        name: gunicorn
+        enabled: yes
+        state: restarted
+
+    # -----------------------------------------------------------------------
+    # nginx reverse proxy - port 80 -> 127.0.0.1:8000
+    # -----------------------------------------------------------------------
+    - name: Remove default nginx site
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+
+    - name: Write nginx site configuration
+      copy:
+        dest: /etc/nginx/sites-available/app
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {
+              listen 80;
+              server_name _;
+
+              client_max_body_size 20M;
+
+              location / {
+                  proxy_pass         http://127.0.0.1:8000;
+                  proxy_http_version 1.1;
+                  proxy_set_header   Host              $host;
+                  proxy_set_header   X-Real-IP         $remote_addr;
+                  proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+                  proxy_set_header   X-Forwarded-Proto $scheme;
+                  proxy_set_header   Upgrade           $http_upgrade;
+                  proxy_set_header   Connection        "upgrade";
+                  proxy_read_timeout 300s;
+                  proxy_connect_timeout 75s;
+              }
+          }
+
+    - name: Enable nginx app site
+      file:
+        src: /etc/nginx/sites-available/app
+        dest: /etc/nginx/sites-enabled/app
+        state: link
+
+    - name: Test nginx configuration
+      command: nginx -t
+      register: nginx_test
+      changed_when: false
+
+    - name: Enable and restart nginx
+      systemd:
+        name: nginx
+        enabled: yes
+        state: restarted
+
+    # -----------------------------------------------------------------------
+    # Wait for gunicorn to come up, then verify locally
+    # -----------------------------------------------------------------------
+    - name: Wait for gunicorn to bind on port 8000
+      wait_for:
+        host: 127.0.0.1
+        port: 8000
+        delay: 5
+        timeout: 60
+        state: started
+
+    - name: Verify app responds on localhost
+      uri:
+        url: http://127.0.0.1:8000/health
+        method: GET
+        status_code: [200, 201, 202, 204, 301, 302]
+        timeout: 30
+      register: health_result
+      retries: 6
+      delay: 10
+      until: health_result.status in [200, 201, 202, 204, 301, 302]
